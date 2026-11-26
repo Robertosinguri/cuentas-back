@@ -1,0 +1,18 @@
+# Lo que NUNCA debe entrar en la imagen
+.git/
+.github/
+.env
+.env.*
+serviceAccountKey.json
+GITHUB_SECRETS_GUIDE.txt
+backups/
+
+# Basura de build
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.deb
+deploy.tar.gz
+*.log
+.DS_Store

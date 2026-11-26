@@ -2,61 +2,127 @@ name: Deploy Cuentas-Back API (Asustor NAS via Cloudflare Tunnel)
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Evita que dos despliegues se pisen en el NAS
+concurrency:
+  group: deploy-cuentas-back
+  cancel-in-progress: false
+
+env:
+  NAS_PATH: /mnt/asustor_data/25-DOCKER/cuentas-back
+  CLOUDFLARED_VERSION: "2026.11.2"
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    # cloudflared lee TUNNEL_SERVICE_TOKEN_ID / _SECRET del entorno: así el token
+    # de Access no aparece en la linea de comandos ni dentro de ~/.ssh/config
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.CF_CLIENT_ID }}
+      TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.CF_CLIENT_SECRET }}
+      SSHPASS: ${{ secrets.SSH_PASSWORD }}
 
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
 
-    - name: Generar serviceAccountKey.json
-      run: |
-        echo '${{ secrets.FIREBASE_SERVICE_ACCOUNT }}' > serviceAccountKey.json
+      - name: Validar el JSON de Firebase (no se envia al servidor)
+        run: |
+          umask 077
+          printf '%s' '${{ secrets.FIREBASE_SERVICE_ACCOUNT }}' > serviceAccountKey.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('serviceAccountKey.json'))
+          assert d.get('type') == 'service_account', 'el secret no es un service_account'
+          assert 'BEGIN PRIVATE KEY' in d['private_key'], 'private_key malformada'
+          print('service_account OK:', d['project_id'], d['client_email'])
+          PY
 
-    - name: Instalar Cloudflared
-      run: |
-        curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-        sudo dpkg -i cloudflared.deb
+      - name: Instalar cloudflared, sshpass y rsync
+        run: |
+          curl -fsSL --retry 3 -o cloudflared.deb \
+            "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64.deb"
+          sudo dpkg -i cloudflared.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass rsync
+          cloudflared --version
+          rsync --version | head -1
 
-    - name: Configurar Túnel SSH con Cloudflare Access
-      run: |
-        mkdir -p ~/.ssh
-        cat <<EOF > ~/.ssh/config
-        Host ${{ secrets.SERVER_HOST }}
-          HostName ${{ secrets.SERVER_HOST }}
-          User roberto
-          StrictHostKeyChecking no
-          UserKnownHostsFile /dev/null
-          ProxyCommand /usr/bin/cloudflared access ssh --hostname %h --id ${{ secrets.CF_CLIENT_ID }} --secret ${{ secrets.CF_CLIENT_SECRET }}
-        EOF
-        chmod 600 ~/.ssh/config
+      - name: Configurar SSH sobre Cloudflare Access
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          cat > ~/.ssh/config <<CFG
+          Host ${SERVER_HOST}
+            HostName ${SERVER_HOST}
+            User roberto
+            ProxyCommand /usr/bin/cloudflared access ssh --hostname %h
+            StrictHostKeyChecking accept-new
+            UserKnownHostsFile ~/.ssh/known_hosts
+            ConnectTimeout 25
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+          CFG
+          chmod 600 ~/.ssh/config
+          sed 's/^/  | /' ~/.ssh/config
 
-    - name: Instalar sshpass
-      run: sudo apt-get update && sudo apt-get install -y sshpass
+      - name: Preflight (DNS + tunel + SSH)
+        run: |
+          echo "SERVER_HOST = ${SERVER_HOST}"
+          getent hosts "${SERVER_HOST}" || {
+            echo "::error::SERVER_HOST (${SERVER_HOST}) no resuelve por DNS: revisa el secret y el ingress del tunel."
+            exit 1
+          }
+          sshpass -e ssh "${SERVER_HOST}" 'echo "SSH OK"; id; docker --version; docker compose version'
 
-    - name: Transferir archivos al Servidor (RSYNC)
-      run: |
-        echo "🚀 Sincronizando archivos con el NAS (excluyendo .git)..."
-        sshpass -p "${{ secrets.SSH_PASSWORD }}" rsync -avz -e "ssh -o StrictHostKeyChecking=no" --exclude '.git' --exclude 'venv' --exclude '__pycache__' ./ ${{ secrets.SERVER_HOST }}:/mnt/asustor_data/25-DOCKER/cuentas-back/
+      - name: Sincronizar archivos (rsync)
+        run: |
+          sshpass -e rsync -rlptvz --delete-delay \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude 'venv/' \
+            --exclude 'env/' \
+            --exclude '__pycache__/' \
+            --exclude '*.pyc' \
+            --exclude '.env' \
+            --exclude '.env.*' \
+            --exclude 'serviceAccountKey.json' \
+            --exclude 'GITHUB_SECRETS_GUIDE.txt' \
+            --exclude 'backups/' \
+            --exclude '*.deb' \
+            --exclude 'deploy.tar.gz' \
+            ./ "${SERVER_HOST}:${NAS_PATH}/"
 
-    - name: Reconstruir y levantar el contenedor Docker
-      run: |
-        echo "🚀 Iniciando despliegue Docker en el NAS..."
-        sshpass -p "${{ secrets.SSH_PASSWORD }}" ssh ${{ secrets.SERVER_HOST }} "bash -s" << 'EOF'
-          set -e
-          cd /mnt/asustor_data/25-DOCKER/cuentas-back
-          echo "🛑 Deteniendo contenedor antiguo..."
-          docker compose down || true
-          echo "🏗️ Construyendo y levantando nueva versión..."
-          docker compose up --build -d
-          echo "🧹 Limpiando imágenes obsoletas..."
-          docker image prune -f
-          echo "✅ Despliegue completado con éxito."
-          docker ps | grep cuentas-back
-        EOF
+      - name: Reconstruir y levantar el contenedor
+        run: |
+          sshpass -e ssh "${SERVER_HOST}" "bash -s" <<'REMOTE'
+            set -euo pipefail
+            cd /mnt/asustor_data/25-DOCKER/cuentas-back
+            echo "--- compose valido ---"
+            docker compose config >/dev/null
+            echo "--- build + up (sin el down previo) ---"
+            docker compose up -d --build --remove-orphans
+            docker image prune -f >/dev/null
+            echo "--- healthcheck ---"
+            for i in $(seq 1 10); do
+              if curl -fsS http://127.0.0.1:3001/ >/dev/null; then echo "API responde"; break; fi
+              if [ "$i" = "10" ]; then
+                echo "la API no responde tras el despliegue"
+                docker compose logs --tail 50
+                exit 1
+              fi
+              sleep 3
+            done
+            docker ps --filter name=cuentas-back --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+          REMOTE
