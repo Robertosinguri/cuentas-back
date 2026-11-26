@@ -24,3 +24,8 @@ GITHUB_SECRETS_GUIDE.txt
 # IDEs
 .vscode/
 .idea/
+
+# Capturas y temporales (no forman parte del proyecto)
+/*.png
+/*.jpg
+*.tmp
